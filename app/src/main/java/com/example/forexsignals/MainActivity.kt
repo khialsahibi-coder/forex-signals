@@ -7,6 +7,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -93,6 +94,14 @@ fun signal(closes: List<Double>): Pair<Signal, Double> {
     return s to r
 }
 
+fun fmt(pair: String, v: Double): String {
+    val d = when { pair.contains("JPY") -> 3; pair == "Gold" -> 2; else -> 5 }
+    return "%.${d}f".format(v)
+}
+
+fun atr(closes: List<Double>, n: Int = 14): Double =
+    closes.takeLast(n + 1).zipWithNext { a, b -> Math.abs(b - a) }.average()
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -118,7 +127,7 @@ fun App() {
     }
 
     Column(
-        Modifier.fillMaxSize().padding(16.dp).statusBarsPadding(),
+        Modifier.fillMaxSize().statusBarsPadding().verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Text("Forex Signals", fontSize = 24.sp)
@@ -130,7 +139,8 @@ fun App() {
             if (error == null) Box(Modifier.fillMaxWidth().height(280.dp), Alignment.Center) { CircularProgressIndicator() }
         } else {
             val (sig, r) = signal(closes)
-            Text("%s  %.5f".format(pair, closes.last()), fontSize = 20.sp)
+            val last = closes.last()
+            Text("%s  %s".format(pair, fmt(pair, last)), fontSize = 20.sp)
             Chart(closes)
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 Legend(Color(0xFF90CAF9), "Price")
@@ -141,6 +151,21 @@ fun App() {
                 Column(Modifier.fillMaxWidth().padding(16.dp)) {
                     Text(sig.label, fontSize = 32.sp, color = Color.White)
                     Text("RSI(14): %.1f".format(r), color = Color.White)
+                    val a = atr(closes)
+                    val levels = when (sig) {
+                        Signal.BUY -> (last - 1.5 * a) to (last + 3.0 * a)
+                        Signal.SELL -> (last + 1.5 * a) to (last - 3.0 * a)
+                        Signal.HOLD -> null
+                    }
+                    if (levels == null) {
+                        Text("No trade. Wait for a clear signal.", color = Color.White)
+                    } else {
+                        Spacer(Modifier.height(8.dp))
+                        Text("Entry: " + fmt(pair, last), color = Color.White, fontSize = 16.sp)
+                        Text("Stop Loss: " + fmt(pair, levels.first), color = Color.White, fontSize = 16.sp)
+                        Text("Take Profit: " + fmt(pair, levels.second), color = Color.White, fontSize = 16.sp)
+                        Text("Risk : Reward = 1 : 2", color = Color.White, fontSize = 12.sp)
+                    }
                 }
             }
             Text("Educational use only. Not financial advice.", fontSize = 12.sp, color = Color.Gray)
