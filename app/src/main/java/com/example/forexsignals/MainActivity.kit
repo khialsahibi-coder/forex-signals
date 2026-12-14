@@ -24,12 +24,10 @@ import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 
-// label -> Yahoo symbol
 val PAIRS = linkedMapOf(
     "EUR/USD" to "EURUSD=X", "GBP/USD" to "GBPUSD=X", "USD/JPY" to "USDJPY=X",
     "AUD/USD" to "AUDUSD=X", "USD/CAD" to "USDCAD=X", "Gold" to "GC=F"
 )
-// label -> (interval, range)
 val FRAMES = linkedMapOf(
     "5m" to ("5m" to "1d"), "15m" to ("15m" to "5d"),
     "1h" to ("60m" to "1mo"), "1d" to ("1d" to "6mo")
@@ -98,30 +96,8 @@ fun signal(closes: List<Double>): Pair<Signal, Double> {
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val prefs = getSharedPreferences("crash", android.content.Context.MODE_PRIVATE)
-        val last = prefs.getString("trace", null)
-        if (last != null) {
-            prefs.edit().remove("trace").apply()
-            val tv = android.widget.TextView(this)
-            tv.text = "CRASH REPORT (screenshot this):\n\n" + last
-            tv.setTextIsSelectable(true)
-            tv.textSize = 11f
-            tv.setPadding(24, 80, 24, 24)
-            val sv = android.widget.ScrollView(this)
-            sv.addView(tv)
-            setContentView(sv)
-            return
-        }
-        val old = Thread.getDefaultUncaughtExceptionHandler()
-        Thread.setDefaultUncaughtExceptionHandler { t, e ->
-            val sw = java.io.StringWriter()
-            e.printStackTrace(java.io.PrintWriter(sw))
-            prefs.edit().putString("trace", sw.toString().take(3000)).commit()
-            old?.uncaughtException(t, e)
-        }
         setContent { MaterialTheme(colorScheme = darkColorScheme()) { Surface { App() } } }
     }
-}
 }
 
 @Composable
@@ -175,7 +151,7 @@ fun App() {
 @Composable
 fun Legend(color: Color, label: String) {
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-        Box(Modifier.size(10.dp).padding(0.dp)) { Canvas(Modifier.fillMaxSize()) { drawCircle(color) } }
+        Canvas(Modifier.size(10.dp)) { drawCircle(color) }
         Text(label, fontSize = 12.sp)
     }
 }
