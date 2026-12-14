@@ -98,8 +98,30 @@ fun signal(closes: List<Double>): Pair<Signal, Double> {
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val prefs = getSharedPreferences("crash", android.content.Context.MODE_PRIVATE)
+        val last = prefs.getString("trace", null)
+        if (last != null) {
+            prefs.edit().remove("trace").apply()
+            val tv = android.widget.TextView(this)
+            tv.text = "CRASH REPORT (screenshot this):\n\n" + last
+            tv.setTextIsSelectable(true)
+            tv.textSize = 11f
+            tv.setPadding(24, 80, 24, 24)
+            val sv = android.widget.ScrollView(this)
+            sv.addView(tv)
+            setContentView(sv)
+            return
+        }
+        val old = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { t, e ->
+            val sw = java.io.StringWriter()
+            e.printStackTrace(java.io.PrintWriter(sw))
+            prefs.edit().putString("trace", sw.toString().take(3000)).commit()
+            old?.uncaughtException(t, e)
+        }
         setContent { MaterialTheme(colorScheme = darkColorScheme()) { Surface { App() } } }
     }
+}
 }
 
 @Composable
