@@ -4,9 +4,11 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -15,7 +17,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
@@ -25,19 +29,23 @@ import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 
+val BG = Color(0xFF0B0F14)
+val CARD = Color(0xFF141A22)
+val GREEN = Color(0xFF00C087)
+val RED = Color(0xFFFF4D5E)
+val AMBER = Color(0xFFF5A623)
+val BLUE = Color(0xFF4DA3FF)
+val MUTED = Color(0xFF8A94A3)
+
 val PAIRS = linkedMapOf(
     "EUR/USD" to "EURUSD=X", "GBP/USD" to "GBPUSD=X", "USD/JPY" to "USDJPY=X",
-    "AUD/USD" to "AUDUSD=X", "USD/CAD" to "USDCAD=X", "Gold" to "GC=F"
-)
-val FRAMES = linkedMapOf(
-    "5m" to ("5m" to "1d"), "15m" to ("15m" to "5d"),
-    "1h" to ("60m" to "1mo"), "1d" to ("1d" to "6mo")
+    "AUD/USD" to "AUDUSD=X", "USD/CAD" to "USDCAD=X", "Gold" to "GC=F", "BTC/USD" to "BTC-USD"
 )
 
 enum class Signal(val label: String, val color: Color) {
-    BUY("BUY", Color(0xFF2E7D32)),
-    SELL("SELL", Color(0xFFC62828)),
-    HOLD("HOLD", Color(0xFF616161))
+    BUY("BUY", GREEN),
+    SELL("SELL", RED),
+    HOLD("WAIT", AMBER)
 }
 
 suspend fun fetchCloses(symbol: String, interval: String, range: String): List<Double> =
@@ -94,34 +102,66 @@ fun signal(closes: List<Double>): Pair<Signal, Double> {
     return s to r
 }
 
+fun atr(closes: List<Double>, n: Int = 14): Double =
+    closes.takeLast(n + 1).zipWithNext { a, b -> Math.abs(b - a) }.average()
+
 fun fmt(pair: String, v: Double): String {
-    val d = when { pair.contains("JPY") -> 3; pair == "Gold" -> 2; else -> 5 }
+    val d = when {
+        pair.contains("JPY") -> 3
+        pair == "Gold" || pair.startsWith("BTC") -> 2
+        else -> 5
+    }
     return "%.${d}f".format(v)
 }
 
-fun atr(closes: List<Double>, n: Int = 14): Double =
-    closes.takeLast(n + 1).zipWithNext { a, b -> Math.abs(b - a) }.average()
+/** Estimated price after [steps] candles: recent trend, capped by volatility. Returns (target, low, high). */
+fun project(closes: List<Double>, steps: Int): Triple<Double, Double, Double> {
+    val n = minOf(30, closes.size)
+    val y = closes.takeLast(n)
+    val xm = (n - 1) / 2.0
+    val ym = y.average()
+    var num = 0.0; var den = 0.0
+    for (i in 0 until n) {
+        num += (i - xm) * (y[i] - ym)
+        den += (i - xm) * (i - xm)
+    }
+    val slope = if (den == 0.0) 0.0 else num / den
+    val band = atr(closes) * Math.sqrt(steps.toDouble())
+    val move = (slope * steps).coerceIn(-2 * band, 2 * band)
+    val target = closes.last() + move
+    return Triple(target, target - band, target + band)
+}
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent { MaterialTheme(colorScheme = darkColorScheme()) { Surface { App() } } }
+        setContent {
+            MaterialTheme(colorScheme = darkColorScheme(background = BG, surface = BG)) {
+                Surface(color = BG) { App() }
+            }
+        }
     }
 }
 
 @Composable
 fun App() {
     var pair by remember { mutableStateOf("EUR/USD") }
-    var frame by remember { mutableStateOf("15m") }
-    var closes by remember { mutableStateOf<List<Double>>(emptyList()) }
+    var chartFrame by remember { mutableStateOf("15m") }
+    var c15 by remember { mutableStateOf<List<Double>>(emptyList()) }
+    var c1h by remember { mutableStateOf<List<Double>>(emptyList()) }
     var error by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(pair, frame) {
-        closes = emptyList()
-        val (interval, range) = FRAMES.getValue(frame)
+    LaunchedEffect(pair) {
+        c15 = emptyList(); c1h = emptyList()
         while (true) {
-            try { closes = fetchCloses(PAIRS.getValue(pair), interval, range); error = null }
-            catch (e: Exception) { error = e.message ?: "Network error" }
+            try {
+                val sym = PAIRS.getValue(pair)
+                c15 = fetchCloses(sym, "15m", "5d")
+                c1h = fetchCloses(sym, "60m", "1mo")
+                error = null
+            } catch (e: Exception) {
+                error = e.message ?: "Network error"
+            }
             delay(60_000)
         }
     }
@@ -130,54 +170,107 @@ fun App() {
         Modifier.fillMaxSize().statusBarsPadding().verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Text("Forex Signals", fontSize = 24.sp)
+        Text("FOREX PRO", fontSize = 12.sp, color = BLUE, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
         Chips(PAIRS.keys.toList(), pair) { pair = it }
-        Chips(FRAMES.keys.toList(), frame) { frame = it }
-        error?.let { Text(it, color = Color(0xFFEF5350)) }
+        error?.let { Text(it, color = RED, fontSize = 13.sp) }
 
-        if (closes.isEmpty()) {
-            if (error == null) Box(Modifier.fillMaxWidth().height(280.dp), Alignment.Center) { CircularProgressIndicator() }
+        if (c15.isEmpty() || c1h.isEmpty()) {
+            if (error == null) Box(Modifier.fillMaxWidth().height(300.dp), Alignment.Center) { CircularProgressIndicator() }
         } else {
-            val (sig, r) = signal(closes)
-            val last = closes.last()
-            Text("%s  %s".format(pair, fmt(pair, last)), fontSize = 20.sp)
-            Chart(closes)
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Legend(Color(0xFF90CAF9), "Price")
-                Legend(Color(0xFFFFB74D), "SMA 9")
-                Legend(Color(0xFFBA68C8), "SMA 21")
+            val (s15, r15) = signal(c15)
+            val (s1h, r1h) = signal(c1h)
+            val final = if (s15 == s1h && s15 != Signal.HOLD) s15 else Signal.HOLD
+            val last = c15.last()
+            val risk = 1.5 * atr(c15)
+            val sl = if (final == Signal.BUY) last - risk else last + risk
+            val tp = if (final == Signal.BUY) last + 3 * risk else last - 3 * risk
+            val (target, lowB, highB) = project(c15, 20)
+            val up = target >= last
+
+            Column {
+                Text(pair, color = MUTED, fontSize = 14.sp)
+                Text(fmt(pair, last), fontSize = 34.sp, fontWeight = FontWeight.Bold)
             }
-            Card(colors = CardDefaults.cardColors(containerColor = sig.color)) {
-                Column(Modifier.fillMaxWidth().padding(16.dp)) {
-                    Text(sig.label, fontSize = 32.sp, color = Color.White)
-                    Text("RSI(14): %.1f".format(r), color = Color.White)
-                    val a = atr(closes)
-                    val levels = when (sig) {
-                        Signal.BUY -> (last - 1.5 * a) to (last + 3.0 * a)
-                        Signal.SELL -> (last + 1.5 * a) to (last - 3.0 * a)
-                        Signal.HOLD -> null
-                    }
-                    if (levels == null) {
-                        Text("No trade. Wait for a clear signal.", color = Color.White)
-                    } else {
-                        Spacer(Modifier.height(8.dp))
-                        Text("Entry: " + fmt(pair, last), color = Color.White, fontSize = 16.sp)
-                        Text("Stop Loss: " + fmt(pair, levels.first), color = Color.White, fontSize = 16.sp)
-                        Text("Take Profit: " + fmt(pair, levels.second), color = Color.White, fontSize = 16.sp)
-                        Text("Risk : Reward = 1 : 2", color = Color.White, fontSize = 12.sp)
+
+            Box(Modifier.fillMaxWidth().background(CARD, RoundedCornerShape(16.dp)).padding(12.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Chips(listOf("15m", "1h"), chartFrame) { chartFrame = it }
+                    val levels = if (final == Signal.HOLD) emptyList()
+                    else listOf(last to MUTED, sl to RED, tp to GREEN)
+                    Chart(if (chartFrame == "15m") c15 else c1h, if (chartFrame == "15m") levels else emptyList())
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Legend(BLUE, "Price"); Legend(AMBER, "SMA 9"); Legend(Color(0xFFBA68C8), "SMA 21")
                     }
                 }
             }
-            Text("Educational use only. Not financial advice.", fontSize = 12.sp, color = Color.Gray)
+
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                TfCard(Modifier.weight(1f), "15 MIN", s15, r15)
+                TfCard(Modifier.weight(1f), "1 HOUR", s1h, r1h)
+            }
+
+            Box(Modifier.fillMaxWidth().background(CARD, RoundedCornerShape(16.dp)).padding(16.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("FINAL SIGNAL (15m + 1h agree)", fontSize = 11.sp, color = MUTED, letterSpacing = 1.sp)
+                    Text(final.label, fontSize = 40.sp, fontWeight = FontWeight.Bold, color = final.color)
+                    if (final == Signal.HOLD) {
+                        val why = if (s15 != Signal.HOLD && s1h != Signal.HOLD && s15 != s1h)
+                            "Timeframes disagree (15m ${s15.label} vs 1h ${s1h.label}). Stay out until they match."
+                        else "No clear trend on both timeframes. Wait for confirmation."
+                        Text(why, color = MUTED, fontSize = 14.sp)
+                    } else {
+                        LevelRow("Entry", fmt(pair, last), Color.White)
+                        LevelRow("Stop Loss", fmt(pair, sl), RED)
+                        LevelRow("Take Profit", fmt(pair, tp), GREEN)
+                        Text("Risk : Reward = 1 : 3", color = BLUE, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+
+            Box(Modifier.fillMaxWidth().background(CARD, RoundedCornerShape(16.dp)).padding(16.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("PRICE IN ~5 HOURS (ESTIMATE)", fontSize = 11.sp, color = MUTED, letterSpacing = 1.sp)
+                    Text(
+                        (if (up) "▲ " else "▼ ") + fmt(pair, target),
+                        fontSize = 26.sp, fontWeight = FontWeight.Bold, color = if (up) GREEN else RED
+                    )
+                    Text("Likely range: ${fmt(pair, lowB)} to ${fmt(pair, highB)}", color = MUTED, fontSize = 13.sp)
+                    Text("Based on the recent trend and volatility. A guide, not a prediction.", color = MUTED, fontSize = 11.sp)
+                }
+            }
+
+            Text(
+                "Sahibi Strategy use only. Not financial advice. Data from Finance, updates every minute.",
+                fontSize = 11.sp, color = MUTED
+            )
         }
+    }
+}
+
+@Composable
+fun TfCard(modifier: Modifier, title: String, s: Signal, r: Double) {
+    Box(modifier.background(CARD, RoundedCornerShape(16.dp)).padding(14.dp)) {
+        Column {
+            Text(title, fontSize = 11.sp, color = MUTED, letterSpacing = 1.sp)
+            Text(s.label, fontSize = 22.sp, fontWeight = FontWeight.Bold, color = s.color)
+            Text("RSI %.0f".format(r), fontSize = 12.sp, color = MUTED)
+        }
+    }
+}
+
+@Composable
+fun LevelRow(label: String, value: String, color: Color) {
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        Text(label, color = MUTED, fontSize = 15.sp)
+        Text(value, color = color, fontSize = 17.sp, fontWeight = FontWeight.Bold)
     }
 }
 
 @Composable
 fun Legend(color: Color, label: String) {
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-        Canvas(Modifier.size(10.dp)) { drawCircle(color) }
-        Text(label, fontSize = 12.sp)
+        Canvas(Modifier.size(8.dp)) { drawCircle(color) }
+        Text(label, fontSize = 11.sp, color = MUTED)
     }
 }
 
@@ -189,11 +282,12 @@ fun Chips(items: List<String>, selected: String, onPick: (String) -> Unit) {
 }
 
 @Composable
-fun Chart(closes: List<Double>) {
+fun Chart(closes: List<Double>, levels: List<Pair<Double, Color>>) {
     val fast = sma(closes, 9)
     val slow = sma(closes, 21)
-    Canvas(Modifier.fillMaxWidth().height(280.dp)) {
-        val lo = closes.min(); val hi = closes.max()
+    Canvas(Modifier.fillMaxWidth().height(260.dp)) {
+        val all = closes + levels.map { it.first }
+        val lo = all.min(); val hi = all.max()
         val range = (hi - lo).takeIf { it > 0 } ?: 1.0
         fun x(i: Int) = size.width * i / (closes.size - 1)
         fun y(v: Double) = (size.height * (1 - (v - lo) / range)).toFloat()
@@ -206,9 +300,12 @@ fun Chart(closes: List<Double>) {
             }
             drawPath(p, color, style = Stroke(w))
         }
-        line(closes, Color(0xFF90CAF9), 3f)
-        line(fast, Color(0xFFFFB74D), 2f)
+        levels.forEach { (v, c) ->
+            drawLine(c, Offset(0f, y(v)), Offset(size.width, y(v)), strokeWidth = 2f,
+                pathEffect = PathEffect.dashPathEffect(floatArrayOf(14f, 10f)))
+        }
+        line(closes, BLUE, 3f)
+        line(fast, AMBER, 2f)
         line(slow, Color(0xFFBA68C8), 2f)
-        drawLine(Color.DarkGray, Offset(0f, y(closes.last())), Offset(size.width, y(closes.last())))
     }
 }
