@@ -40,7 +40,8 @@ val MUTED = Color(0xFF8A94A3)
 
 val PAIRS = linkedMapOf(
     "EUR/USD" to "EURUSD=X", "GBP/USD" to "GBPUSD=X", "USD/JPY" to "USDJPY=X",
-    "AUD/USD" to "AUDUSD=X", "USD/CAD" to "USDCAD=X", "Gold" to "XAUUSD=X", "BTC/USD" to "BTC-USD"
+    "AUD/USD" to "AUDUSD=X", "USD/CAD" to "USDCAD=X",
+    "Gold" to "XAUUSD=X", "Gold Live" to "PAXG-USD", "BTC/USD" to "BTC-USD"
 )
 
 enum class Signal(val label: String, val color: Color) {
@@ -86,25 +87,43 @@ fun yahooFeed(symbol: String, interval: String, range: String): Feed {
     return Feed(out.takeLast(120), maxOf(lastT, liveT))
 }
 
-fun coinbaseFeed(granularity: Int): Feed {
-    val arr = JSONArray(httpGet("https://api.exchange.coinbase.com/products/BTC-USD/candles?granularity=$granularity"))
+fun coinbaseFeed(product: String, granularity: Int): Feed {
+    val arr = JSONArray(httpGet("https://api.exchange.coinbase.com/products/$product/candles?granularity=$granularity"))
     if (arr.length() < 30) error("Not enough data")
     val rows = (0 until arr.length()).map { arr.getJSONArray(it) }.sortedBy { it.getLong(0) }
-    return Feed(rows.map { it.getDouble(4) }.takeLast(120), rows.last().getLong(0))
+    val closes = rows.map { it.getDouble(4) }.takeLast(120).toMutableList()
+    var t = rows.last().getLong(0)
+    try {
+        val tick = JSONObject(httpGet("https://api.exchange.coinbase.com/products/$product/ticker"))
+        closes[closes.size - 1] = tick.getString("price").toDouble()
+        t = System.currentTimeMillis() / 1000
+    } catch (e: Exception) {
+        // keep candle close if ticker fails
+    }
+    return Feed(closes, t)
 }
+
+fun goldYahoo(interval: String, range: String): Feed =
+    listOf("XAUUSD=X", "GC=F")
+        .mapNotNull { runCatching { yahooFeed(it, interval, range) }.getOrNull() }
+        .maxByOrNull { it.lastTime } ?: error("No gold data available")
 
 suspend fun fetchFeed(pair: String, tf: String): Feed = withContext(Dispatchers.IO) {
     val interval = if (tf == "15m") "15m" else "60m"
     val range = if (tf == "15m") "5d" else "1mo"
+    val gran = if (tf == "15m") 900 else 3600
     when (pair) {
         "BTC/USD" -> try {
-            coinbaseFeed(if (tf == "15m") 900 else 3600)
+            coinbaseFeed("BTC-USD", gran)
         } catch (e: Exception) {
             yahooFeed("BTC-USD", interval, range)
         }
-        "Gold" -> listOf("XAUUSD=X", "GC=F")
-            .mapNotNull { runCatching { yahooFeed(it, interval, range) }.getOrNull() }
-            .maxByOrNull { it.lastTime } ?: error("No gold data available")
+        "Gold Live" -> try {
+            coinbaseFeed("PAXG-USD", gran)
+        } catch (e: Exception) {
+            goldYahoo(interval, range)
+        }
+        "Gold" -> goldYahoo(interval, range)
         else -> yahooFeed(PAIRS.getValue(pair), interval, range)
     }
 }
@@ -146,7 +165,7 @@ fun atr(closes: List<Double>, n: Int = 14): Double =
 fun fmt(pair: String, v: Double): String {
     val d = when {
         pair.contains("JPY") -> 3
-        pair == "Gold" || pair.startsWith("BTC") -> 2
+        pair.startsWith("Gold") || pair.startsWith("BTC") -> 2
         else -> 5
     }
     return "%.${d}f".format(v)
@@ -198,7 +217,7 @@ fun App() {
             } catch (e: Exception) {
                 error = e.message ?: "Network error"
             }
-            delay(60_000)
+            delay(30_000)
         }
     }
 
@@ -206,7 +225,7 @@ fun App() {
         Modifier.fillMaxSize().statusBarsPadding().verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Text("FOREX PRO", fontSize = 12.sp, color = BLUE, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
+        Text("KHS | FOREX PRO", fontSize = 12.sp, color = BLUE, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
         Chips(PAIRS.keys.toList(), pair) { pair = it }
         error?.let { Text(it, color = RED, fontSize = 13.sp) }
 
@@ -228,7 +247,7 @@ fun App() {
             val up = target >= last
 
             val ageMin = ((System.currentTimeMillis() / 1000 - a.lastTime) / 60).coerceAtLeast(0)
-            val ageText = if (ageMin < 60) "$ageMin min ago" else "${ageMin / 60} h ${ageMin % 60} min ago"
+            val ageText = if (ageMin < 1) "just now" else if (ageMin < 60) "$ageMin min ago" else "${ageMin / 60} h ${ageMin % 60} min ago"
             val timeText = java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault())
                 .format(java.util.Date(a.lastTime * 1000))
             val stale = ageMin > 30
@@ -237,9 +256,21 @@ fun App() {
                 Text(pair, color = MUTED, fontSize = 14.sp)
                 Text(fmt(pair, last), fontSize = 34.sp, fontWeight = FontWeight.Bold)
                 Text(
-                    "Updated $timeText ($ageText)" + if (stale) "  - data delayed or market closed" else "",
+                    "Price updated $timeText ($ageText)" + if (stale) "  - delayed or market closed" else "",
                     fontSize = 12.sp, color = if (stale) AMBER else MUTED
                 )
+                if (pair == "Gold") {
+                    Text(
+                        "Gold from Yahoo can be about 10 min delayed. Pick Gold Live for a real-time feed.",
+                        fontSize = 11.sp, color = MUTED
+                    )
+                }
+                if (pair == "Gold Live") {
+                    Text(
+                        "Real-time gold (PAXG token). Close to spot gold but not identical to your broker price.",
+                        fontSize = 11.sp, color = MUTED
+                    )
+                }
             }
 
             Box(Modifier.fillMaxWidth().background(CARD, RoundedCornerShape(16.dp)).padding(12.dp)) {
@@ -290,7 +321,7 @@ fun App() {
             }
 
             Text(
-                "Educational use only. Not financial advice. Updates every minute.",
+                "Sahibi Strategy use only. Not financial advice. Refreshes every 30 seconds.",
                 fontSize = 11.sp, color = MUTED
             )
         }
