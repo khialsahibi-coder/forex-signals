@@ -25,6 +25,7 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
@@ -39,7 +40,7 @@ val MUTED = Color(0xFF8A94A3)
 
 val PAIRS = linkedMapOf(
     "EUR/USD" to "EURUSD=X", "GBP/USD" to "GBPUSD=X", "USD/JPY" to "USDJPY=X",
-    "AUD/USD" to "AUDUSD=X", "USD/CAD" to "USDCAD=X", "Gold" to "GC=F", "BTC/USD" to "BTC-USD"
+    "AUD/USD" to "AUDUSD=X", "USD/CAD" to "USDCAD=X", "Gold" to "XAUUSD=X", "BTC/USD" to "BTC-USD"
 )
 
 enum class Signal(val label: String, val color: Color) {
@@ -48,28 +49,65 @@ enum class Signal(val label: String, val color: Color) {
     HOLD("WAIT", AMBER)
 }
 
-suspend fun fetchCloses(symbol: String, interval: String, range: String): List<Double> =
-    withContext(Dispatchers.IO) {
-        val sym = symbol.replace("=", "%3D")
-        val url = URL("https://query1.finance.yahoo.com/v8/finance/chart/$sym?interval=$interval&range=$range")
-        val conn = url.openConnection() as HttpURLConnection
-        conn.setRequestProperty("User-Agent", "Mozilla/5.0")
-        conn.connectTimeout = 10000
-        conn.readTimeout = 10000
-        try {
-            val json = JSONObject(conn.inputStream.bufferedReader().readText())
-            val result = json.getJSONObject("chart").optJSONArray("result")
-                ?: error("No data returned")
-            val arr = result.getJSONObject(0).getJSONObject("indicators")
-                .getJSONArray("quote").getJSONObject(0).getJSONArray("close")
-            val out = ArrayList<Double>()
-            for (i in 0 until arr.length()) if (!arr.isNull(i)) out.add(arr.getDouble(i))
-            if (out.size < 30) error("Not enough data")
-            out.takeLast(120)
-        } finally {
-            conn.disconnect()
+class Feed(val closes: List<Double>, val lastTime: Long)
+
+fun httpGet(url: String): String {
+    val conn = URL(url).openConnection() as HttpURLConnection
+    conn.setRequestProperty("User-Agent", "Mozilla/5.0")
+    conn.connectTimeout = 10000
+    conn.readTimeout = 10000
+    try {
+        return conn.inputStream.bufferedReader().readText()
+    } finally {
+        conn.disconnect()
+    }
+}
+
+fun yahooFeed(symbol: String, interval: String, range: String): Feed {
+    val sym = symbol.replace("=", "%3D")
+    val json = JSONObject(httpGet("https://query1.finance.yahoo.com/v8/finance/chart/$sym?interval=$interval&range=$range"))
+    val result = json.getJSONObject("chart").optJSONArray("result") ?: error("No data returned")
+    val r0 = result.getJSONObject(0)
+    val closeArr = r0.getJSONObject("indicators").getJSONArray("quote").getJSONObject(0).getJSONArray("close")
+    val tsArr = r0.getJSONArray("timestamp")
+    val out = ArrayList<Double>()
+    var lastT = 0L
+    for (i in 0 until closeArr.length()) {
+        if (!closeArr.isNull(i)) {
+            out.add(closeArr.getDouble(i))
+            lastT = tsArr.getLong(i)
         }
     }
+    if (out.size < 30) error("Not enough data")
+    val meta = r0.optJSONObject("meta")
+    val live = meta?.optDouble("regularMarketPrice", 0.0) ?: 0.0
+    val liveT = meta?.optLong("regularMarketTime", 0L) ?: 0L
+    if (live > 0.0) out[out.size - 1] = live
+    return Feed(out.takeLast(120), maxOf(lastT, liveT))
+}
+
+fun coinbaseFeed(granularity: Int): Feed {
+    val arr = JSONArray(httpGet("https://api.exchange.coinbase.com/products/BTC-USD/candles?granularity=$granularity"))
+    if (arr.length() < 30) error("Not enough data")
+    val rows = (0 until arr.length()).map { arr.getJSONArray(it) }.sortedBy { it.getLong(0) }
+    return Feed(rows.map { it.getDouble(4) }.takeLast(120), rows.last().getLong(0))
+}
+
+suspend fun fetchFeed(pair: String, tf: String): Feed = withContext(Dispatchers.IO) {
+    val interval = if (tf == "15m") "15m" else "60m"
+    val range = if (tf == "15m") "5d" else "1mo"
+    when (pair) {
+        "BTC/USD" -> try {
+            coinbaseFeed(if (tf == "15m") 900 else 3600)
+        } catch (e: Exception) {
+            yahooFeed("BTC-USD", interval, range)
+        }
+        "Gold" -> listOf("XAUUSD=X", "GC=F")
+            .mapNotNull { runCatching { yahooFeed(it, interval, range) }.getOrNull() }
+            .maxByOrNull { it.lastTime } ?: error("No gold data available")
+        else -> yahooFeed(PAIRS.getValue(pair), interval, range)
+    }
+}
 
 fun sma(data: List<Double>, n: Int): List<Double?> =
     data.indices.map { i -> if (i < n - 1) null else data.subList(i - n + 1, i + 1).average() }
@@ -114,7 +152,6 @@ fun fmt(pair: String, v: Double): String {
     return "%.${d}f".format(v)
 }
 
-/** Estimated price after [steps] candles: recent trend, capped by volatility. Returns (target, low, high). */
 fun project(closes: List<Double>, steps: Int): Triple<Double, Double, Double> {
     val n = minOf(30, closes.size)
     val y = closes.takeLast(n)
@@ -147,17 +184,16 @@ class MainActivity : ComponentActivity() {
 fun App() {
     var pair by remember { mutableStateOf("EUR/USD") }
     var chartFrame by remember { mutableStateOf("15m") }
-    var c15 by remember { mutableStateOf<List<Double>>(emptyList()) }
-    var c1h by remember { mutableStateOf<List<Double>>(emptyList()) }
+    var f15 by remember { mutableStateOf<Feed?>(null) }
+    var f1h by remember { mutableStateOf<Feed?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(pair) {
-        c15 = emptyList(); c1h = emptyList()
+        f15 = null; f1h = null
         while (true) {
             try {
-                val sym = PAIRS.getValue(pair)
-                c15 = fetchCloses(sym, "15m", "5d")
-                c1h = fetchCloses(sym, "60m", "1mo")
+                f15 = fetchFeed(pair, "15m")
+                f1h = fetchFeed(pair, "1h")
                 error = null
             } catch (e: Exception) {
                 error = e.message ?: "Network error"
@@ -170,13 +206,17 @@ fun App() {
         Modifier.fillMaxSize().statusBarsPadding().verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Text("FOREX PRO", fontSize = 12.sp, color = BLUE, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
+        Text("Sahibi | FOREX PRO", fontSize = 12.sp, color = BLUE, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
         Chips(PAIRS.keys.toList(), pair) { pair = it }
         error?.let { Text(it, color = RED, fontSize = 13.sp) }
 
-        if (c15.isEmpty() || c1h.isEmpty()) {
+        val a = f15
+        val b = f1h
+        if (a == null || b == null) {
             if (error == null) Box(Modifier.fillMaxWidth().height(300.dp), Alignment.Center) { CircularProgressIndicator() }
         } else {
+            val c15 = a.closes
+            val c1h = b.closes
             val (s15, r15) = signal(c15)
             val (s1h, r1h) = signal(c1h)
             val final = if (s15 == s1h && s15 != Signal.HOLD) s15 else Signal.HOLD
@@ -187,9 +227,19 @@ fun App() {
             val (target, lowB, highB) = project(c15, 20)
             val up = target >= last
 
+            val ageMin = ((System.currentTimeMillis() / 1000 - a.lastTime) / 60).coerceAtLeast(0)
+            val ageText = if (ageMin < 60) "$ageMin min ago" else "${ageMin / 60} h ${ageMin % 60} min ago"
+            val timeText = java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault())
+                .format(java.util.Date(a.lastTime * 1000))
+            val stale = ageMin > 30
+
             Column {
                 Text(pair, color = MUTED, fontSize = 14.sp)
                 Text(fmt(pair, last), fontSize = 34.sp, fontWeight = FontWeight.Bold)
+                Text(
+                    "Updated $timeText ($ageText)" + if (stale) "  - data delayed or market closed" else "",
+                    fontSize = 12.sp, color = if (stale) AMBER else MUTED
+                )
             }
 
             Box(Modifier.fillMaxWidth().background(CARD, RoundedCornerShape(16.dp)).padding(12.dp)) {
@@ -240,7 +290,7 @@ fun App() {
             }
 
             Text(
-                "Sahibi Strategy use only. Not financial advice. Data from Finance, updates every minute.",
+                "KHS Strategy use only. Not financial advice. Updates every minute.",
                 fontSize = 11.sp, color = MUTED
             )
         }
@@ -288,24 +338,4 @@ fun Chart(closes: List<Double>, levels: List<Pair<Double, Color>>) {
     Canvas(Modifier.fillMaxWidth().height(260.dp)) {
         val all = closes + levels.map { it.first }
         val lo = all.min(); val hi = all.max()
-        val range = (hi - lo).takeIf { it > 0 } ?: 1.0
-        fun x(i: Int) = size.width * i / (closes.size - 1)
-        fun y(v: Double) = (size.height * (1 - (v - lo) / range)).toFloat()
-        fun line(vals: List<Double?>, color: Color, w: Float) {
-            val p = Path(); var started = false
-            vals.forEachIndexed { i, v ->
-                if (v != null) {
-                    if (!started) { p.moveTo(x(i), y(v)); started = true } else p.lineTo(x(i), y(v))
-                }
-            }
-            drawPath(p, color, style = Stroke(w))
-        }
-        levels.forEach { (v, c) ->
-            drawLine(c, Offset(0f, y(v)), Offset(size.width, y(v)), strokeWidth = 2f,
-                pathEffect = PathEffect.dashPathEffect(floatArrayOf(14f, 10f)))
-        }
-        line(closes, BLUE, 3f)
-        line(fast, AMBER, 2f)
-        line(slow, Color(0xFFBA68C8), 2f)
-    }
-}
+        val range = (hi - lo).
