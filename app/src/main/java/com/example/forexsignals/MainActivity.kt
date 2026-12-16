@@ -206,7 +206,7 @@ fun App() {
         Modifier.fillMaxSize().statusBarsPadding().verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Text("Sahibi | FOREX PRO", fontSize = 12.sp, color = BLUE, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
+        Text("FOREX PRO", fontSize = 12.sp, color = BLUE, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
         Chips(PAIRS.keys.toList(), pair) { pair = it }
         error?.let { Text(it, color = RED, fontSize = 13.sp) }
 
@@ -290,7 +290,7 @@ fun App() {
             }
 
             Text(
-                "KHS Strategy use only. Not financial advice. Updates every minute.",
+                "Educational use only. Not financial advice. Updates every minute.",
                 fontSize = 11.sp, color = MUTED
             )
         }
@@ -338,4 +338,24 @@ fun Chart(closes: List<Double>, levels: List<Pair<Double, Color>>) {
     Canvas(Modifier.fillMaxWidth().height(260.dp)) {
         val all = closes + levels.map { it.first }
         val lo = all.min(); val hi = all.max()
-        val range = (hi - lo).
+        val range = (hi - lo).takeIf { it > 0 } ?: 1.0
+        fun x(i: Int) = size.width * i / (closes.size - 1)
+        fun y(v: Double) = (size.height * (1 - (v - lo) / range)).toFloat()
+        fun line(vals: List<Double?>, color: Color, w: Float) {
+            val p = Path(); var started = false
+            vals.forEachIndexed { i, v ->
+                if (v != null) {
+                    if (!started) { p.moveTo(x(i), y(v)); started = true } else p.lineTo(x(i), y(v))
+                }
+            }
+            drawPath(p, color, style = Stroke(w))
+        }
+        levels.forEach { (v, c) ->
+            drawLine(c, Offset(0f, y(v)), Offset(size.width, y(v)), strokeWidth = 2f,
+                pathEffect = PathEffect.dashPathEffect(floatArrayOf(14f, 10f)))
+        }
+        line(closes, BLUE, 3f)
+        line(fast, AMBER, 2f)
+        line(slow, Color(0xFFBA68C8), 2f)
+    }
+}
